@@ -1,36 +1,134 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    
-    // Function to check if user is admin
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core helpers
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function approxEqual(a, b) {
+      return (a - b) <= 0.001 && (b - a) <= 0.001;
+    }
+
+    // Admin check: requires verified email claim OR approved admin role document in /users/{uid}
     function isAdmin() {
-      return request.auth != null && (
-        request.auth.token.get('email', '') == 'jaikladigital@gmail.com' ||
-        request.auth.token.get('email', '') == 'admin@jaikladigital.com' ||
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') == 'admin')
+      return isSignedIn() && (
+        (request.auth.token.get('email_verified', false) == true && (
+          request.auth.token.get('email', '') == 'jaikladigital@gmail.com' ||
+          request.auth.token.get('email', '') == 'admin@jaikladigital.com'
+        )) ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') == 'admin' &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('status', 'approved') == 'approved')
       );
     }
 
-    // Function to check if user is staff (or admin)
+    // Staff or Admin check: requires verified domain email claim OR approved staff/admin role doc
     function isStaffOrAdmin() {
-      return request.auth != null && (
+      return isSignedIn() && (
         isAdmin() ||
-        (request.auth.token.get('email', '') != '' && request.auth.token.get('email', '').matches('.*@jaikladigital[.]com')) ||
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') == 'staff')
+        (request.auth.token.get('email_verified', false) == true &&
+         request.auth.token.get('email', '') != '' &&
+         request.auth.token.get('email', '').matches('.*@jaikladigital[.]com')) ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') == 'staff' &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('status', 'approved') == 'approved')
       );
+    }
+
+    // Schema validators for Cashless Wallet
+    function isValidWallet(data) {
+      return data.keys().hasAll([
+          'walletId', 'ticketId', 'seatId', 'tableId', 'userName',
+          'balance', 'totalToppedUp', 'totalSpent', 'totalRefunded',
+          'status', 'walletCode', 'pinEnabled', 'version',
+          'createdAt', 'updatedAt', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'walletId', 'ticketId', 'seatId', 'tableId', 'userName',
+          'balance', 'totalToppedUp', 'totalSpent', 'totalRefunded',
+          'status', 'walletCode', 'pinEnabled', 'pinHash', 'pinSalt',
+          'ownerEmail', 'ownerLineUserId', 'notifyPreference',
+          'version', 'createdAt', 'updatedAt', 'updatedBy'
+        ]) &&
+        data.walletId is string && isValidId(data.walletId) &&
+        data.ticketId is string && data.ticketId.size() >= 1 && data.ticketId.size() <= 100 &&
+        data.seatId is number && data.seatId >= 0 && data.seatId <= 500 &&
+        data.tableId is string && data.tableId.size() >= 1 && data.tableId.size() <= 64 &&
+        data.userName is string && data.userName.size() <= 120 &&
+        data.balance is number && data.balance >= 0 && data.balance <= 500000 &&
+        data.totalToppedUp is number && data.totalToppedUp >= 0 && data.totalToppedUp <= 2000000 &&
+        data.totalSpent is number && data.totalSpent >= 0 && data.totalSpent <= 2000000 &&
+        data.totalRefunded is number && data.totalRefunded >= 0 && data.totalRefunded <= 2000000 &&
+        data.status in ['active', 'frozen', 'closed'] &&
+        data.walletCode is string && data.walletCode.size() >= 16 && data.walletCode.size() <= 128 &&
+        data.pinEnabled is bool &&
+        (!('pinHash' in data) || (data.pinHash is string && data.pinHash.size() <= 128)) &&
+        (!('pinSalt' in data) || (data.pinSalt is string && data.pinSalt.size() <= 128)) &&
+        (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 160)) &&
+        (!('ownerLineUserId' in data) || (data.ownerLineUserId is string && data.ownerLineUserId.size() <= 128)) &&
+        (!('notifyPreference' in data) || data.notifyPreference in ['default', 'all', 'important_only', 'threshold', 'digest_only']) &&
+        data.version is number && data.version >= 1 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128;
+    }
+
+    function isValidWalletTx(data) {
+      return data.keys().hasAll([
+          'txId', 'walletId', 'ticketId', 'seatId', 'userName',
+          'type', 'amount', 'balanceBefore', 'balanceAfter',
+          'boothId', 'boothName', 'paymentMethod', 'referenceNote',
+          'staffUid', 'staffEmail', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'txId', 'walletId', 'ticketId', 'seatId', 'userName',
+          'type', 'amount', 'balanceBefore', 'balanceAfter',
+          'boothId', 'boothName', 'paymentMethod', 'referenceNote',
+          'staffUid', 'staffEmail', 'createdAt'
+        ]) &&
+        data.txId is string && isValidId(data.txId) &&
+        data.walletId is string && isValidId(data.walletId) &&
+        data.ticketId is string && data.ticketId.size() >= 1 && data.ticketId.size() <= 100 &&
+        data.seatId is number && data.seatId >= 0 && data.seatId <= 500 &&
+        data.userName is string && data.userName.size() <= 120 &&
+        data.type in ['topup', 'payment', 'refund', 'freeze', 'unfreeze', 'pin_update', 'code_rotate'] &&
+        data.amount is number && data.amount >= 0 && data.amount <= 100000 &&
+        data.balanceBefore is number && data.balanceBefore >= 0 && data.balanceBefore <= 500000 &&
+        data.balanceAfter is number && data.balanceAfter >= 0 && data.balanceAfter <= 500000 &&
+        data.boothId is string && data.boothId.size() >= 1 && data.boothId.size() <= 128 &&
+        data.boothName is string && data.boothName.size() <= 120 &&
+        data.paymentMethod in ['cash', 'transfer', 'promptpay', 'wallet', 'system'] &&
+        data.referenceNote is string && data.referenceNote.size() <= 300 &&
+        data.staffUid is string && data.staffUid == request.auth.uid &&
+        data.staffEmail is string && data.staffEmail.size() <= 160 &&
+        data.createdAt == request.time;
     }
 
     match /config/{document=**} {
-      // Anyone can read config to load the event name, date, etc.
       allow read: if true;
-      // Only admin can update config
       allow write: if isAdmin();
     }
 
     match /tables/{tableId} {
-      // Anyone can read tables to see what's available
       allow read: if true;
       allow create: if isStaffOrAdmin();
       allow update: if true;
@@ -38,13 +136,9 @@ service cloud.firestore {
     }
 
     match /tickets/{ticketId} {
-      // Anyone can read a ticket initially, maybe we can restrict reading later if needed, but for now allow to check QR etc.
-      allow read: if true; 
-      // Anyone can create a ticket by purchasing
+      allow read: if true;
       allow create: if true;
-      // Only staff or admin can update (like check-in)
       allow update: if isStaffOrAdmin();
-      // Only admin can delete
       allow delete: if isAdmin();
     }
 
@@ -61,22 +155,27 @@ service cloud.firestore {
     }
 
     match /users/{userId} {
-      // Users can get their own role, admins can read and list all
-      allow get: if request.auth != null && (request.auth.uid == userId || isAdmin());
+      allow get: if isSignedIn() && (request.auth.uid == userId || isAdmin());
       allow list: if isAdmin();
-      allow create: if request.auth.uid == userId || isAdmin();
+      // Prevent self-role escalation: non-admin self-registration can only create pending 'user' profile
+      allow create: if isAdmin() || (
+        isSignedIn() &&
+        request.auth.uid == userId &&
+        incoming().get('role', 'user') == 'user' &&
+        incoming().get('status', 'pending') == 'pending'
+      );
       allow update, delete: if isAdmin();
     }
-    
+
     match /help_requests/{requestId} {
       allow create: if isStaffOrAdmin();
       allow read, update: if isStaffOrAdmin();
       allow delete: if isAdmin();
     }
-    
+
     match /staff_logs/{logId} {
       allow read: if isAdmin();
-      allow create: if request.auth != null;
+      allow create: if isSignedIn();
       allow delete: if isAdmin();
     }
 
@@ -88,6 +187,214 @@ service cloud.firestore {
     match /boothScanLogs/{logId} {
       allow read: if true;
       allow write: if isStaffOrAdmin();
+    }
+
+    // Cashless Attendee Wallets (Zero anonymous access; admin-only top-up/refund/PIN/code rotation)
+    match /wallets/{walletId} {
+      allow read: if isStaffOrAdmin();
+
+      allow create: if isValidId(walletId) &&
+        isValidWallet(incoming()) &&
+        incoming().walletId == walletId &&
+        incoming().totalSpent == 0 &&
+        incoming().totalRefunded == 0 &&
+        incoming().status == 'active' &&
+        incoming().version == 1 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid &&
+        (
+          (isStaffOrAdmin() && incoming().balance == 0 && incoming().totalToppedUp == 0) ||
+          (isAdmin() && incoming().balance > 0 && approxEqual(incoming().totalToppedUp, incoming().balance))
+        );
+
+      allow update: if isValidId(walletId) &&
+        isValidWallet(incoming()) &&
+        incoming().walletId == existing().walletId &&
+        incoming().ticketId == existing().ticketId &&
+        incoming().seatId == existing().seatId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().version == existing().version + 1 &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid &&
+        (
+          // 1) Booth Payment (Staff or Admin): strictly deducts balance from active wallet
+          (
+            isStaffOrAdmin() &&
+            existing().status == 'active' &&
+            incoming().balance >= 0 &&
+            incoming().balance < existing().balance &&
+            incoming().totalSpent > existing().totalSpent &&
+            approxEqual(incoming().totalSpent - existing().totalSpent, existing().balance - incoming().balance) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalSpent', 'version', 'updatedAt', 'updatedBy'])
+          ) ||
+          // 2) Emergency Card Freeze (Staff or Admin): blocks spending without altering balance
+          (
+            isStaffOrAdmin() &&
+            incoming().status == 'frozen' &&
+            incoming().balance == existing().balance &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'version', 'updatedAt', 'updatedBy'])
+          ) ||
+          // 3) Top-Up (Admin ONLY): adds balance & increments totalToppedUp
+          (
+            isAdmin() &&
+            existing().status != 'closed' &&
+            incoming().balance > existing().balance &&
+            incoming().totalToppedUp > existing().totalToppedUp &&
+            approxEqual(incoming().totalToppedUp - existing().totalToppedUp, incoming().balance - existing().balance) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['tableId', 'userName', 'balance', 'totalToppedUp', 'version', 'updatedAt', 'updatedBy'])
+          ) ||
+          // 4) Refund (Admin ONLY): deducts balance & increments totalRefunded
+          (
+            isAdmin() &&
+            incoming().balance >= 0 &&
+            incoming().balance < existing().balance &&
+            incoming().totalRefunded > existing().totalRefunded &&
+            approxEqual(incoming().totalRefunded - existing().totalRefunded, existing().balance - incoming().balance) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalRefunded', 'version', 'updatedAt', 'updatedBy'])
+          ) ||
+          // 5) Status / PIN / Code Rotation / Notification Contacts (Admin ONLY): never alters balance
+          (
+            isAdmin() &&
+            incoming().balance == existing().balance &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'pinEnabled', 'pinSalt', 'pinHash', 'walletCode', 'ownerEmail', 'ownerLineUserId', 'notifyPreference', 'version', 'updatedAt', 'updatedBy'])
+          )
+        );
+
+      // Never allow deleting financial wallet accounts from client SDK
+      allow delete: if false;
+    }
+
+    // Immutable Append-Only Cashless Ledger
+    match /walletTransactions/{txId} {
+      allow read: if isStaffOrAdmin();
+
+      allow create: if isValidId(txId) &&
+        isStaffOrAdmin() &&
+        isValidWalletTx(incoming()) &&
+        incoming().txId == txId &&
+        existsAfter(/databases/$(database)/documents/wallets/$(incoming().walletId)) &&
+        approxEqual(
+          getAfter(/databases/$(database)/documents/wallets/$(incoming().walletId)).data.balance,
+          incoming().balanceAfter
+        ) &&
+        (
+          (
+            incoming().type == 'topup' &&
+            isAdmin() &&
+            incoming().amount > 0 &&
+            approxEqual(incoming().balanceBefore + incoming().amount, incoming().balanceAfter)
+          ) ||
+          (
+            incoming().type == 'payment' &&
+            isStaffOrAdmin() &&
+            incoming().amount > 0 &&
+            incoming().paymentMethod == 'wallet' &&
+            approxEqual(incoming().balanceBefore - incoming().amount, incoming().balanceAfter) &&
+            exists(/databases/$(database)/documents/booths/$(incoming().boothId))
+          ) ||
+          (
+            incoming().type == 'refund' &&
+            isAdmin() &&
+            incoming().amount > 0 &&
+            approxEqual(incoming().balanceBefore - incoming().amount, incoming().balanceAfter)
+          ) ||
+          (
+            incoming().type == 'freeze' &&
+            isStaffOrAdmin() &&
+            incoming().amount == 0 &&
+            incoming().balanceAfter == incoming().balanceBefore
+          ) ||
+          (
+            incoming().type in ['unfreeze', 'pin_update', 'code_rotate'] &&
+            isAdmin() &&
+            incoming().amount == 0 &&
+            incoming().balanceAfter == incoming().balanceBefore
+          )
+        );
+
+      // Strictly immutable ledger
+      allow update, delete: if false;
+    }
+
+    // Per-Ticket Cashless Financial Reports & Statements (Staff/Admin only; zero anonymous access)
+    match /ticketWalletReports/{ticketId} {
+      allow read: if isStaffOrAdmin();
+      allow create, update: if isValidId(ticketId) &&
+        isStaffOrAdmin() &&
+        incoming().ticketId == ticketId &&
+        incoming().totalToppedUp is number && incoming().totalToppedUp >= 0 &&
+        incoming().totalSpent is number && incoming().totalSpent >= 0 &&
+        incoming().totalRefunded is number && incoming().totalRefunded >= 0 &&
+        incoming().entryCount is number && incoming().entryCount >= 1 &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+
+      // Immutable per-ticket transaction entries
+      match /entries/{txId} {
+        allow read: if isStaffOrAdmin();
+        allow create: if isValidId(txId) &&
+          isStaffOrAdmin() &&
+          isValidWalletTx(incoming()) &&
+          incoming().txId == txId &&
+          incoming().ticketId == ticketId;
+        allow update, delete: if false;
+      }
+
+      // Immutable notification delivery logs (email / LINE push)
+      match /notifyLogs/{logId} {
+        allow read: if isStaffOrAdmin();
+        allow create: if isValidId(logId) &&
+          isStaffOrAdmin() &&
+          incoming().ticketId == ticketId &&
+          incoming().channel in ['email', 'line'] &&
+          incoming().status in ['sent', 'skipped', 'failed'] &&
+          incoming().staffUid == request.auth.uid &&
+          incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+    }
+
+    // Protected Organizer & Booth Tax/Receipt Profiles (contains Tax ID / National ID — zero public access!)
+    function isValidTaxProfile(data) {
+      return data.keys().hasAll([
+          'profileId', 'scope', 'boothId', 'taxExempt', 'entityType',
+          'legalName', 'branchCode', 'taxId', 'vatRegistered', 'vatRate',
+          'withholdingTaxRate', 'address', 'phone', 'email', 'receiptFooterNote',
+          'updatedAt', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'profileId', 'scope', 'boothId', 'taxExempt', 'entityType',
+          'legalName', 'branchCode', 'taxId', 'vatRegistered', 'vatRate',
+          'withholdingTaxRate', 'address', 'phone', 'email', 'receiptFooterNote',
+          'updatedAt', 'updatedBy'
+        ]) &&
+        data.profileId is string && isValidId(data.profileId) &&
+        data.scope in ['organizer', 'booth'] &&
+        data.boothId is string && data.boothId.size() <= 100 &&
+        data.taxExempt is bool &&
+        data.entityType in ['individual', 'juristic'] &&
+        data.legalName is string && data.legalName.size() <= 180 &&
+        data.branchCode is string && data.branchCode.size() <= 32 &&
+        data.taxId is string && (data.taxId.size() == 0 || data.taxId.matches('^[0-9]{13}$')) &&
+        data.vatRegistered is bool &&
+        data.vatRate is number && data.vatRate >= 0 && data.vatRate <= 100 &&
+        data.withholdingTaxRate is number && data.withholdingTaxRate >= 0 && data.withholdingTaxRate <= 100 &&
+        data.address is string && data.address.size() <= 400 &&
+        data.phone is string && data.phone.size() <= 40 &&
+        data.email is string && data.email.size() <= 160 &&
+        data.receiptFooterNote is string && data.receiptFooterNote.size() <= 240 &&
+        data.updatedAt == request.time &&
+        data.updatedBy == request.auth.uid;
+    }
+
+    match /taxProfiles/{profileId} {
+      allow read: if isStaffOrAdmin();
+      allow create, update: if isValidId(profileId) &&
+        isAdmin() &&
+        isValidTaxProfile(incoming()) &&
+        incoming().profileId == profileId;
+      allow delete: if false;
     }
   }
 }

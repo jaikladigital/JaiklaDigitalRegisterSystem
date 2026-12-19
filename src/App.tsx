@@ -12,6 +12,7 @@ import { db, auth, handleFirestoreError, OperationType } from './lib/firebase';
 import { logStaffAction } from './lib/logger';
 import { addTicket, updateTicket, updateTable, deleteTable, addSurvey, addLuckyDrawWinner, updateLuckyDrawWinner, updateConfig } from './lib/firebaseCollections';
 import { getResilientLocation, isValidCoordinates } from './utils/locationHelpers';
+import { hexToRgb } from './utils/themeHelpers';
 
 
 import { ConfigContext, translations } from './ConfigContext';
@@ -71,10 +72,21 @@ const DEFAULT_CONFIG = {
   consentDataTypes: 'ชื่อ-นามสกุล, เบอร์โทรศัพท์, อีเมล, รูปภาพ',
   consentPurpose: 'ดำเนินกิจกรรม',
   boothGpPercent: 15,
-  adminTabsOrder: ['overview', 'move_seats', 'users', 'logs', 'emails', 'notifications', 'slips', 'booths'],
+  adminTabsOrder: ['overview', 'move_seats', 'users', 'logs', 'emails', 'notifications', 'slips', 'booths', 'wallet'],
   eventRadiusKm: 2,
   eventLocationName: '',
-  lineSupportOa: '@454hwmgg'
+  lineSupportOa: '@454hwmgg',
+  walletMaxPaymentPerTx: 5000,
+  walletMaxTopUpPerTx: 50000,
+  walletRequirePinOverAmount: 1000,
+  walletNotifyEmailEnabled: true,
+  walletNotifyLineEnabled: true,
+  walletNotifyMode: 'important_only',
+  walletNotifyMinAmount: 300,
+  taxReceiptEnabled: false,
+  taxReceiptRequireMerchantDetails: false,
+  taxReceiptIncludeIdOnCustomerReceipt: true,
+  taxReceiptMaskPersonalId: true
 };
 
 export default function App() {
@@ -591,13 +603,19 @@ export default function App() {
     ? (view === 'ADMIN' && themePreview?.accentColor ? themePreview.accentColor : (config.accentColor || '#10b981'))
     : activePrimaryColor;
 
+  const activePrimaryRgb = (() => {
+    const { r, g, b } = hexToRgb(activePrimaryColor);
+    return `${r}, ${g}, ${b}`;
+  })();
+
   useEffect(() => {
     if (typeof document === 'undefined') return;
     const rootStyle = document.documentElement.style;
     rootStyle.setProperty('--theme-primary', activePrimaryColor);
+    rootStyle.setProperty('--theme-primary-rgb', activePrimaryRgb);
     rootStyle.setProperty('--theme-secondary', activeSecondaryColor);
     rootStyle.setProperty('--theme-accent', activeAccentColor);
-  }, [activePrimaryColor, activeSecondaryColor, activeAccentColor]);
+  }, [activePrimaryColor, activePrimaryRgb, activeSecondaryColor, activeAccentColor]);
 
   return (
     <ConfigContext.Provider value={{ config, setConfig: async (newConfig: any) => {
@@ -637,6 +655,7 @@ export default function App() {
       <div 
         style={{
           '--theme-primary': activePrimaryColor,
+          '--theme-primary-rgb': activePrimaryRgb,
           '--theme-secondary': activeSecondaryColor,
           '--theme-accent': activeAccentColor,
         } as React.CSSProperties} 

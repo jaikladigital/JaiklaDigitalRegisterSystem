@@ -1,8 +1,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, prefer-const, no-empty, react-hooks/exhaustive-deps */
 import React, { useState, useContext } from 'react';
-import { ScanLine, CheckCircle2, AlertCircle, GlassWater, Camera, X, ClipboardList, Gift, Store, ShoppingCart, UserCheck, ShieldCheck, History, Landmark } from 'lucide-react';
+import { ScanLine, CheckCircle2, AlertCircle, GlassWater, Camera, X, ClipboardList, Gift, Store, ShoppingCart, UserCheck, ShieldCheck, History, Landmark, Wallet, KeyRound, Lock, Loader2 } from 'lucide-react';
 import ThaiQRPayment from './ThaiQRPayment';
-import { TicketPayload, ZoneType, EventBooth, BoothScanLog } from '../types';
+import { TicketPayload, ZoneType, EventBooth, BoothScanLog, WalletAccount } from '../types';
 import { ConfigContext } from '../ConfigContext';
 import { Scanner } from '@yudiel/react-qr-scanner';
 import { db } from '../lib/firebase';
@@ -12,6 +12,18 @@ import {
   calculateCartPriceWithWelcomeDrinks,
   calculateDrinkPrice 
 } from '../utils/welcomeDrinks';
+import {
+  buildWalletId,
+  chargeWalletAtBooth,
+  DEFAULT_MAX_PAYMENT_PER_TX,
+  DEFAULT_REQUIRE_PIN_OVER_AMOUNT,
+  generateTxId,
+  getWallet,
+  parseQrForWallet,
+  updateWalletStatus,
+  validatePositiveAmount,
+} from '../lib/walletService';
+import { dispatchWalletNotifications } from '../lib/walletNotifications';
 
 export default function StaffPortalView({ 
   tickets, 
@@ -46,6 +58,29 @@ export default function StaffPortalView({
   const [boothNotes, setBoothNotes] = useState<string>('');
   const [boothScanResult, setBoothScanResult] = useState<{status: 'success' | 'warning' | 'error', message: string} | null>(null);
   const [isBoothCameraActive, setIsBoothCameraActive] = useState(false);
+  const [boothPayMode, setBoothPayMode] = useState<'log' | 'cashless'>('cashless');
+  const [pendingWalletCharge, setPendingWalletCharge] = useState<{
+    wallet: WalletAccount;
+    ticket: TicketPayload;
+    seatId: number;
+    amount: number;
+    expectedWalletCode?: string;
+    txId: string;
+    notes: string;
+    qrKind: 'wallet_v2' | 'ticket_qr' | 'raw_ticket';
+  } | null>(null);
+  const [cashlessPin, setCashlessPin] = useState('');
+  const [isCheckingWallet, setIsCheckingWallet] = useState(false);
+  const [isChargingWallet, setIsChargingWallet] = useState(false);
+  const [lastCashlessReceipt, setLastCashlessReceipt] = useState<{
+    txId: string;
+    userName: string;
+    boothName: string;
+    amount: number;
+    balanceAfter: number;
+    seatId: number;
+    notifySummary?: string;
+  } | null>(null);
 
   const [scanResult, setScanResult] = useState<{status: 'success' | 'warning' | 'error', message: string} | null>(null);
   const [isCameraActive, setIsCameraActive] = useState(false);
@@ -141,35 +176,44 @@ export default function StaffPortalView({
   };
 
   const processBoothScan = async (scannedData: string) => {
+    setLastCashlessReceipt(null);
     if (!selectedBoothId) {
-      alert("📊 โปรดเลือกบูธกิจกรรมของคุณจากรายการด้านล่างก่อนสแกน");
+      setBoothScanResult({
+        status: 'error',
+        message: '📊 โปรดเลือกบูธกิจกรรมของคุณจากรายการด้านบนก่อนสแกน',
+      });
+      setIsBoothCameraActive(false);
       return;
     }
     const currentBooth = booths.find(b => b.id === selectedBoothId);
     if (!currentBooth) {
-      alert("❌ ไม่พบข้อมูลบูธกิจกรรมที่เลือก");
+      setBoothScanResult({
+        status: 'error',
+        message: '❌ ไม่พบข้อมูลบูธกิจกรรมที่เลือก',
+      });
+      setIsBoothCameraActive(false);
       return;
     }
 
-    let searchId = scannedData;
-    let scannedSeatId: number | undefined;
-    let scannedTableId: string | undefined;
-    let isJson = false;
+    let parsedQr: ReturnType<typeof parseQrForWallet>;
     try {
-      const parsed = JSON.parse(scannedData);
-      if (parsed.ticketId) {
-        searchId = parsed.ticketId;
-        scannedSeatId = parsed.seatId;
-        scannedTableId = parsed.tableId;
-        isJson = true;
-      }
-    } catch (e) {}
+      parsedQr = parseQrForWallet(scannedData);
+    } catch (err: any) {
+      setBoothScanResult({ status: 'error', message: `❌ ${err.message}` });
+      setIsBoothCameraActive(false);
+      return;
+    }
+
+    const searchId = parsedQr.ticketId;
+    const scannedSeatId = parsedQr.seatId;
+    const scannedTableId = parsedQr.tableId;
+    const isJson = parsedQr.kind !== 'raw_ticket';
 
     const targetTicket = tickets.find(t => t.id === searchId);
     if (!targetTicket) {
       setBoothScanResult({
         status: "error",
-        message: "❌ ไม่พบข้อมูลบัตรผู้ร่วมกิจกรรมนี้ในระบบ กรุณาลองแสกนใหม่อีกครั้ง"
+        message: "❌ ไม่พบข้อมูลบัตรผู้ร่วมกิจกรรมนี้ในระบบ กรุณาลองสแกนใหม่อีกครั้ง"
       });
       setIsBoothCameraActive(false);
       return;
@@ -191,14 +235,95 @@ export default function StaffPortalView({
       if (isMismatched) {
         setBoothScanResult({
           status: 'error',
-          message: `❌ บูธกิจกรรม: ตั๋วเก่ายกเลิกแล้ว (ไม่สามารถร่วมกิจกรรมได้):\n\nคุณ ${targetTicket.userName}\nได้ทำการย้ายที่นั่งไปแล้ว!\n\n📍 ที่นั่งปัจจุบัน: โต๊ะ ${dbTableId} (ที่นั่ง [${dbSeatIds.join(', ')}])\n\nกรุณาใช้ QR Code บัตรใหม่ในการร่วมสนุก`
+          message: `❌ บูธกิจกรรม: ตั๋วเก่ายกเลิกแล้ว (ไม่สามารถใช้จ่ายหรือร่วมกิจกรรมได้):\n\nคุณ ${targetTicket.userName}\nได้ทำการย้ายที่นั่งไปแล้ว!\n\n📍 ที่นั่งปัจจุบัน: โต๊ะ ${dbTableId} (ที่นั่ง [${dbSeatIds.join(', ')}])\n\nกรุณาใช้ QR Code บัตรใหม่ในการทำรายการ`
         });
         setIsBoothCameraActive(false);
         return;
       }
     }
 
+    // CASHLESS WALLET MODE: 2-Step Verification (NEVER auto-deduct on scan!)
+    if (boothPayMode === 'cashless') {
+      const maxPay = Number(config?.walletMaxPaymentPerTx) || DEFAULT_MAX_PAYMENT_PER_TX;
+      let chargeAmount = 0;
+      try {
+        chargeAmount = validatePositiveAmount(boothSalesAmount, maxPay);
+      } catch (err: any) {
+        setBoothScanResult({ status: 'error', message: `⚠️ ${err.message}` });
+        setIsBoothCameraActive(false);
+        return;
+      }
+
+      const resolvedSeatId =
+        scannedSeatId !== undefined
+          ? scannedSeatId
+          : targetTicket.seatIds && targetTicket.seatIds.length > 0
+            ? targetTicket.seatIds[0]
+            : 1;
+      const walletId = parsedQr.walletId || buildWalletId(targetTicket.id, resolvedSeatId);
+
+      setIsCheckingWallet(true);
+      setIsBoothCameraActive(false);
+      setBoothScanResult(null);
+      setPendingWalletCharge(null);
+      setCashlessPin('');
+
+      try {
+        const wallet = await getWallet(walletId);
+        if (!wallet) {
+          setBoothScanResult({
+            status: 'error',
+            message: `❌ บัตรของคุณ ${targetTicket.userName} (ที่นั่ง ${resolvedSeatId}) ยังไม่ได้เปิดกระเป๋า Cashless หรือยังไม่มียอดเงิน\nกรุณาให้ผู้ร่วมงานติดต่อจุดเติมเงิน (Cashless Desk)`,
+          });
+          return;
+        }
+        if (parsedQr.kind === 'wallet_v2' && parsedQr.walletCode && wallet.walletCode !== parsedQr.walletCode) {
+          setBoothScanResult({
+            status: 'error',
+            message: `⛔ คิวอาร์โค้ดนี้ถูกยกเลิกแล้ว!\nมีผู้ดูแลระบบออกรหัส Wallet QR ใหม่ให้คุณ ${wallet.userName} แล้ว กรุณาใช้บัตร Wallet QR ล่าสุดเท่านั้น`,
+          });
+          return;
+        }
+        if (wallet.status === 'frozen') {
+          setBoothScanResult({
+            status: 'error',
+            message: `🔒 กระเป๋าเงินของคุณ ${wallet.userName} ถูกอายัดชั่วคราว (Frozen)\nไม่สามารถตัดเงินได้ กรุณาติดต่อแอดมิน`,
+          });
+          return;
+        }
+        if (wallet.status === 'closed') {
+          setBoothScanResult({
+            status: 'error',
+            message: `⛔ กระเป๋าเงินของคุณ ${wallet.userName} ถูกปิดใช้งานแล้ว`,
+          });
+          return;
+        }
+
+        // Validated -> open 2-step confirmation panel with idempotency key
+        setPendingWalletCharge({
+          wallet,
+          ticket: targetTicket,
+          seatId: resolvedSeatId,
+          amount: chargeAmount,
+          expectedWalletCode: parsedQr.kind === 'wallet_v2' ? parsedQr.walletCode : undefined,
+          txId: generateTxId('pay'),
+          notes: boothNotes || '',
+          qrKind: parsedQr.kind,
+        });
+      } catch (err: any) {
+        setBoothScanResult({
+          status: 'error',
+          message: `❌ ตรวจสอบกระเป๋าเงินไม่สำเร็จ: ${err.message || 'กรุณาตรวจสอบสิทธิ์เจ้าหน้าที่'}`,
+        });
+      } finally {
+        setIsCheckingWallet(false);
+      }
+      return;
+    }
+
+    // STANDARD LOG / PROMPTPAY MODE (Preserved behavior)
     try {
+      const amountVal = Number(boothSalesAmount) || 0;
       await addDoc(collection(db, "boothScanLogs"), {
         boothId: currentBooth.id,
         boothName: currentBooth.name,
@@ -207,16 +332,16 @@ export default function StaffPortalView({
         userName: targetTicket.userName,
         phone: targetTicket.phone || "-",
         timestamp: new Date().toISOString(),
-        salesAmount: Number(boothSalesAmount) || 0,
-        notes: boothNotes || ""
+        salesAmount: amountVal,
+        notes: boothNotes || "",
+        paymentMethod: amountVal > 0 ? "promptpay" : "log_only",
       });
 
       setBoothScanResult({
         status: "success",
-        message: `🎉 บันทึกการเข้าร่วมกิจกรรมของ คุณ ${targetTicket.userName} ที่บูธ ${currentBooth.name} สำเร็จแล้ว!\n💰 ยอดซื้อขาย: ฿${(Number(boothSalesAmount) || 0).toLocaleString()} บาท\n📝 โน้ตย่อ: ${boothNotes || "-"}`
+        message: `🎉 บันทึกการเข้าร่วมกิจกรรมของ คุณ ${targetTicket.userName} ที่บูธ ${currentBooth.name} สำเร็จแล้ว!\n💰 ยอดซื้อขาย: ฿${amountVal.toLocaleString()} บาท\n📝 โน้ตย่อ: ${boothNotes || "-"}`
       });
 
-      // Clear transient fields
       setBoothSalesAmount("");
       setBoothNotes("");
       setIsBoothCameraActive(false);
@@ -226,6 +351,146 @@ export default function StaffPortalView({
         message: `❌ เกิดข้อผิดพลาดในการบันทึก: ${err.message}`
       });
       setIsBoothCameraActive(false);
+    }
+  };
+
+  const handleConfirmCashlessCharge = async () => {
+    if (!pendingWalletCharge || isChargingWallet) return;
+    const currentBooth = booths.find(b => b.id === selectedBoothId);
+    if (!currentBooth) return;
+
+    if (pendingWalletCharge.wallet.pinEnabled && !/^\d{4,6}$/.test(cashlessPin.trim())) {
+      setBoothScanResult({
+        status: 'error',
+        message: '🔑 บัตรนี้เปิดใช้รหัส PIN กรุณาให้เจ้าของบัตรกรอก PIN 4-6 หลักก่อนยืนยันตัดเงิน',
+      });
+      return;
+    }
+
+    setIsChargingWallet(true);
+    setBoothScanResult(null);
+    try {
+      const maxPay = Number(config?.walletMaxPaymentPerTx) || DEFAULT_MAX_PAYMENT_PER_TX;
+      const result = await chargeWalletAtBooth({
+        txId: pendingWalletCharge.txId,
+        walletId: pendingWalletCharge.wallet.walletId,
+        expectedWalletCode: pendingWalletCharge.expectedWalletCode,
+        boothId: currentBooth.id,
+        boothName: currentBooth.name,
+        amount: pendingWalletCharge.amount,
+        pin: cashlessPin.trim(),
+        referenceNote: pendingWalletCharge.notes || `สแกนจ่ายที่บูธ ${currentBooth.name}`,
+        maxPaymentPerTx: maxPay,
+      });
+
+      // Mirror sale to boothScanLogs so existing reports & client dashboard stay in sync
+      if (!result.deduplicated) {
+        try {
+          await addDoc(collection(db, "boothScanLogs"), {
+            boothId: currentBooth.id,
+            boothName: currentBooth.name,
+            ticketId: pendingWalletCharge.ticket.id,
+            seatId: pendingWalletCharge.seatId,
+            userName: pendingWalletCharge.wallet.userName,
+            phone: pendingWalletCharge.ticket.phone || "-",
+            timestamp: new Date().toISOString(),
+            salesAmount: pendingWalletCharge.amount,
+            notes: pendingWalletCharge.notes
+              ? `[Cashless] ${pendingWalletCharge.notes}`
+              : "[Cashless Wallet]",
+            paymentMethod: "wallet",
+            walletTxId: result.transaction.txId,
+          });
+        } catch (logErr) {
+          console.error("Wallet charge succeeded, booth log write failed:", logErr);
+        }
+      }
+
+      let notifySummary = 'บันทึกเข้ารายงานบัตรเรียบร้อยแล้ว';
+      if (!result.deduplicated) {
+        try {
+          const notifyRes = await dispatchWalletNotifications({
+            tx: result.transaction,
+            wallet: result.wallet,
+            recipientEmail: result.wallet.ownerEmail || pendingWalletCharge.ticket.email,
+            recipientLineUserId: result.wallet.ownerLineUserId,
+            config,
+          });
+          const parts: string[] = [];
+          if (notifyRes.email.status === 'sent') parts.push('อีเมล ✓');
+          if (notifyRes.line.status === 'sent') parts.push('LINE ✓');
+          if (notifyRes.suppressedByPolicy) {
+            notifySummary = 'บันทึกรายงานประจำบัตรแล้ว (งดส่งแจ้งเตือนรายครั้งตามโหมดลดการรบกวน)';
+          } else {
+            notifySummary =
+              parts.length > 0
+                ? `ส่งแจ้งเตือนแล้ว (${parts.join(', ')}) และบันทึกรายงานบัตรแล้ว`
+                : 'บันทึกรายงานประจำบัตรเรียบร้อย (ยังไม่ได้ส่งอีเมล/LINE)';
+          }
+        } catch (notifyErr) {
+          console.error('Receipt notification error:', notifyErr);
+        }
+      }
+
+      setLastCashlessReceipt({
+        txId: result.transaction.txId,
+        userName: pendingWalletCharge.wallet.userName,
+        boothName: currentBooth.name,
+        amount: pendingWalletCharge.amount,
+        balanceAfter: result.wallet.balance,
+        seatId: pendingWalletCharge.seatId,
+        notifySummary,
+      });
+      setBoothScanResult({
+        status: 'success',
+        message: result.deduplicated
+          ? 'รายการนี้ถูกตัดเงินเรียบร้อยแล้ว (ป้องกันการตัดซ้ำอัตโนมัติ)'
+          : `✅ ตัดเงิน Cashless สำเร็จ! คุณ ${pendingWalletCharge.wallet.userName}\nยอดคงเหลือล่าสุด: ฿${result.wallet.balance.toLocaleString('th-TH', { minimumFractionDigits: 2 })}\n${notifySummary}`,
+      });
+      setPendingWalletCharge(null);
+      setCashlessPin('');
+      setBoothSalesAmount('');
+      setBoothNotes('');
+    } catch (err: any) {
+      setBoothScanResult({
+        status: 'error',
+        message: `❌ ตัดเงินไม่สำเร็จ: ${err.message}`,
+      });
+    } finally {
+      setIsChargingWallet(false);
+    }
+  };
+
+  const handleEmergencyFreezeFromBooth = async () => {
+    if (!pendingWalletCharge || isChargingWallet) return;
+    setIsChargingWallet(true);
+    try {
+      const frozenRes = await updateWalletStatus({
+        txId: generateTxId('freeze'),
+        walletId: pendingWalletCharge.wallet.walletId,
+        status: 'frozen',
+        referenceNote: 'แจ้งอายัดด่วนจากจุดสแกนบูธ',
+      });
+      dispatchWalletNotifications({
+        tx: frozenRes.transaction,
+        wallet: frozenRes.wallet,
+        recipientEmail: frozenRes.wallet.ownerEmail || pendingWalletCharge.ticket.email,
+        recipientLineUserId: frozenRes.wallet.ownerLineUserId,
+        config,
+      }).catch(console.error);
+      setBoothScanResult({
+        status: 'warning',
+        message: `🔒 อายัดกระเป๋าของคุณ ${pendingWalletCharge.wallet.userName} เรียบร้อยแล้ว เพื่อความปลอดภัย กรุณาให้ติดต่อจุดแอดมิน`,
+      });
+      setPendingWalletCharge(null);
+      setCashlessPin('');
+    } catch (err: any) {
+      setBoothScanResult({
+        status: 'error',
+        message: `❌ อายัดบัตรไม่สำเร็จ: ${err.message}`,
+      });
+    } finally {
+      setIsChargingWallet(false);
     }
   };
 
@@ -798,37 +1063,97 @@ export default function StaffPortalView({
 
               {selectedBoothId && (() => {
                 const currentBooth = booths.find(b => b.id === selectedBoothId);
+                const maxPayLimit = Number(config?.walletMaxPaymentPerTx) || DEFAULT_MAX_PAYMENT_PER_TX;
+                const pinAlertThreshold = Number(config?.walletRequirePinOverAmount) || DEFAULT_REQUIRE_PIN_OVER_AMOUNT;
                 return (
                   <div className="space-y-4 animate-in fade-in slide-in-from-top-2">
+                    {/* Payment Mode Toggle: Cashless Wallet vs PromptPay / Log */}
+                    <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-2xl border border-slate-200/80">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBoothPayMode('cashless');
+                          setBoothScanResult(null);
+                          setPendingWalletCharge(null);
+                          setCashlessPin('');
+                        }}
+                        className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-xl text-[11px] font-bold transition cursor-pointer ${
+                          boothPayMode === 'cashless'
+                            ? 'bg-white text-emerald-700 shadow-sm border border-emerald-200'
+                            : 'text-slate-500 hover:text-slate-800'
+                        }`}
+                      >
+                        <Wallet className="w-3.5 h-3.5" />
+                        ตัดเงินกระเป๋า Cashless
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBoothPayMode('log');
+                          setBoothScanResult(null);
+                          setPendingWalletCharge(null);
+                          setCashlessPin('');
+                        }}
+                        className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-xl text-[11px] font-bold transition cursor-pointer ${
+                          boothPayMode === 'log'
+                            ? 'bg-white text-slate-800 shadow-sm border border-slate-200'
+                            : 'text-slate-500 hover:text-slate-800'
+                        }`}
+                      >
+                        <Landmark className="w-3.5 h-3.5" />
+                        PromptPay / บันทึกยอด
+                      </button>
+                    </div>
+
+                    {boothPayMode === 'cashless' && (
+                      <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-3 text-[11px] text-emerald-900 flex items-start gap-2">
+                        <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                        <div>
+                          <p className="font-bold">โหมดรับชำระ Cashless (สแกน → ตรวจยอด → ยืนยันตัดเงิน)</p>
+                          <p className="text-emerald-700 mt-0.5">
+                            รองรับทั้ง QR บัตรรายบุคคล และ Wallet QR v2 • วงเงินสูงสุด ฿{maxPayLimit.toLocaleString()}/ครั้ง
+                          </p>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="grid grid-cols-1 gap-4">
                       <div className="space-y-1.5">
-                        <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider">ระบุยอดซื้อจำหน่าย (บาท - เพื่อจัดรายงานยอดขาย)</label>
+                        <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider">
+                          {boothPayMode === 'cashless'
+                            ? 'ยอดเงินที่ต้องการตัดจ่าย (บาท) *'
+                            : 'ระบุยอดซื้อจำหน่าย (บาท - เพื่อจัดรายงานยอดขาย)'}
+                        </label>
                         <div className="relative">
                           <span className="absolute left-4 top-1/2 -translate-y-1/2 font-extrabold text-slate-400">฿</span>
                           <input
                             type="number"
-                            min="0"
+                            min={boothPayMode === 'cashless' ? '1' : '0'}
+                            step="any"
                             value={boothSalesAmount}
-                            onChange={(e) => setBoothSalesAmount(e.target.value)}
-                            className="w-full pl-8 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-rose-500"
-                            placeholder="0"
+                            onChange={(e) => {
+                              setBoothSalesAmount(e.target.value);
+                              setPendingWalletCharge(null);
+                            }}
+                            className="w-full pl-8 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-primary"
+                            placeholder={boothPayMode === 'cashless' ? 'เช่น 120' : '0'}
                           />
                         </div>
                       </div>
 
                       <div className="space-y-1.5">
-                        <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider">รายละเอียดกิจกรรม / สินค้าที่แลกเปลี่ยน</label>
+                        <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider">รายละเอียดสินค้า / รายการ</label>
                         <input
                           type="text"
                           value={boothNotes}
                           onChange={(e) => setBoothNotes(e.target.value)}
-                          className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl font-medium text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-rose-500"
-                          placeholder="เช่น รับสิทธิ์ร่วมสนุก, ซื้อบัตรเติมคำ, ขนมหม้อแกง"
+                          className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl font-medium text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-primary"
+                          placeholder="เช่น เครื่องดื่ม 2 แก้ว, เสื้อกิจกรรม"
                         />
                       </div>
                     </div>
 
-                    {currentBooth && currentBooth.promptpayId && Number(boothSalesAmount) > 0 && (
+                    {boothPayMode === 'log' && currentBooth && currentBooth.promptpayId && Number(boothSalesAmount) > 0 && (
                       <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 border-dashed flex flex-col items-center">
                         <div className="flex items-center gap-1.5 text-xs text-slate-500 font-bold mb-3">
                           <Landmark className="w-4 h-4 text-primary shrink-0" />
@@ -843,38 +1168,194 @@ export default function StaffPortalView({
                       </div>
                     )}
 
-                    {isBoothCameraActive ? (
-                      <div className="w-full max-w-[280px] flex flex-col items-center mx-auto mt-4">
-                        <div className="w-full rounded-3xl overflow-hidden shadow-inner border-4 border-rose-300 relative bg-slate-900 aspect-square">
-                          <Scanner 
-                            onScan={(result) => result && result.length > 0 && processBoothScan(result[0].rawValue)}
-                            components={{ audio: false, finder: false }}
-                            styles={{ container: { width: '100%', height: '100%' } }}
-                          />
-                          <div className="absolute inset-0 border-4 border-slate-800/10 pointer-events-none z-10" />
-                          <div className="absolute inset-x-0 top-1/2 h-0.5 bg-rose-500 shadow-[0_0_15px_var(--theme-primary)] opacity-80 animate-pulse z-20" />
-                          <button 
-                            type="button"
-                            onClick={() => setIsBoothCameraActive(false)}
-                            className="absolute top-2 right-2 bg-black/50 p-2 rounded-full text-white hover:bg-black/80 z-30 transition-colors"
-                            title="ปิดกล้อง"
-                          >
-                            <X className="w-5 h-5" />
-                          </button>
-                        </div>
-                        <p className="text-[10px] font-bold text-rose-500 uppercase tracking-widest mt-2 animate-pulse">กล้องบูธกำลังแสตนด์บาย...</p>
+                    {/* Loading indicator while checking Firestore wallet */}
+                    {isCheckingWallet && (
+                      <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 flex items-center justify-center gap-2 text-xs font-bold text-slate-600">
+                        <Loader2 className="w-4 h-4 animate-spin text-primary" />
+                        กำลังตรวจสอบยอดเงินและสถานะบัตร...
                       </div>
-                    ) : (
-                      <div 
-                        className="w-full h-40 rounded-2xl flex flex-col items-center justify-center bg-rose-50/40 border border-dashed border-rose-200 cursor-pointer hover:bg-rose-50 transition-all duration-300 group mt-4 shadow-sm"
-                        onClick={() => setIsBoothCameraActive(true)}
-                      >
-                        <div className="p-3 bg-white rounded-xl shadow-sm border border-rose-100 group-hover:scale-110 transition-transform">
-                          <Camera className="w-8 h-8 text-rose-500" />
+                    )}
+
+                    {/* 2-Step Confirmation Card (Cashless Wallet) */}
+                    {pendingWalletCharge && (() => {
+                      const remaining = pendingWalletCharge.wallet.balance - pendingWalletCharge.amount;
+                      const isInsufficient = remaining < 0;
+                      const needsPinWarning =
+                        !pendingWalletCharge.wallet.pinEnabled &&
+                        pendingWalletCharge.amount >= pinAlertThreshold;
+
+                      return (
+                        <div className="rounded-2xl border-2 border-emerald-300 bg-white shadow-lg p-4 space-y-3 animate-in zoom-in-95">
+                          <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-slate-100">
+                            <div>
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                {pendingWalletCharge.qrKind === 'wallet_v2' ? 'Wallet QR v2 ยืนยันรหัสแล้ว' : 'สแกนจาก QR บัตรรายบุคคล'}
+                              </span>
+                              <p className="font-black text-slate-800 text-base mt-1.5">
+                                คุณ {pendingWalletCharge.wallet.userName}
+                              </p>
+                              <p className="text-[11px] text-slate-500">
+                                โต๊ะ {pendingWalletCharge.wallet.tableId} • ที่นั่ง {pendingWalletCharge.seatId}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPendingWalletCharge(null);
+                                setCashlessPin('');
+                              }}
+                              className="p-1.5 rounded-full hover:bg-slate-100 text-slate-400 cursor-pointer"
+                            >
+                              <X className="w-4 h-4" />
+                            </button>
+                          </div>
+
+                          <div className="grid grid-cols-3 gap-2 text-center">
+                            <div className="bg-slate-50 rounded-xl p-2.5">
+                              <p className="text-[10px] font-bold text-slate-400">ยอดคงเหลือ</p>
+                              <p className="font-mono font-black text-slate-800 text-sm mt-0.5">
+                                ฿{pendingWalletCharge.wallet.balance.toLocaleString('th-TH', { minimumFractionDigits: 2 })}
+                              </p>
+                            </div>
+                            <div className="bg-rose-50 rounded-xl p-2.5">
+                              <p className="text-[10px] font-bold text-rose-500">ตัดจ่ายครั้งนี้</p>
+                              <p className="font-mono font-black text-rose-700 text-sm mt-0.5">
+                                -฿{pendingWalletCharge.amount.toLocaleString('th-TH', { minimumFractionDigits: 2 })}
+                              </p>
+                            </div>
+                            <div className={`rounded-xl p-2.5 ${isInsufficient ? 'bg-red-100' : 'bg-emerald-50'}`}>
+                              <p className={`text-[10px] font-bold ${isInsufficient ? 'text-red-700' : 'text-emerald-600'}`}>
+                                จะคงเหลือ
+                              </p>
+                              <p className={`font-mono font-black text-sm mt-0.5 ${isInsufficient ? 'text-red-700' : 'text-emerald-700'}`}>
+                                ฿{remaining.toLocaleString('th-TH', { minimumFractionDigits: 2 })}
+                              </p>
+                            </div>
+                          </div>
+
+                          {isInsufficient && (
+                            <p className="text-[11px] font-bold text-red-700 bg-red-50 border border-red-200 rounded-xl p-2.5">
+                              ⚠️ ยอดเงินคงเหลือไม่พอสำหรับการชำระครั้งนี้ กรุณาให้ผู้ร่วมงานเติมเงินเพิ่มที่จุด Cashless Desk
+                            </p>
+                          )}
+
+                          {needsPinWarning && !isInsufficient && (
+                            <p className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-2.5">
+                              💡 ยอดชำระเกิน ฿{pinAlertThreshold.toLocaleString()} แต่บัตรนี้ยังไม่ตั้ง PIN แนะนำให้ตรวจสอบตัวตนผู้ถือบัตรก่อนยืนยัน
+                            </p>
+                          )}
+
+                          {pendingWalletCharge.wallet.pinEnabled && !isInsufficient && (
+                            <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-3 space-y-1.5">
+                              <label className="text-[11px] font-bold text-indigo-900 flex items-center gap-1.5">
+                                <KeyRound className="w-3.5 h-3.5 text-indigo-600" />
+                                กรุณาให้เจ้าของบัตรกรอกรหัส PIN (4-6 หลัก) *
+                              </label>
+                              <input
+                                type="password"
+                                inputMode="numeric"
+                                maxLength={6}
+                                value={cashlessPin}
+                                onChange={(e) => setCashlessPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                                placeholder="••••"
+                                className="w-full px-3 py-2 bg-white border border-indigo-300 rounded-xl text-center tracking-[0.4em] font-mono font-black text-base text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                              />
+                            </div>
+                          )}
+
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              disabled={isChargingWallet || isInsufficient}
+                              onClick={handleConfirmCashlessCharge}
+                              className="flex-1 inline-flex items-center justify-center gap-2 py-3 rounded-xl bg-emerald-600 text-white text-xs font-black hover:bg-emerald-700 disabled:opacity-50 transition cursor-pointer shadow-sm"
+                            >
+                              {isChargingWallet ? (
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                              ) : (
+                                <CheckCircle2 className="w-4 h-4" />
+                              )}
+                              ยืนยันตัดเงิน ฿{pendingWalletCharge.amount.toLocaleString()}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isChargingWallet}
+                              onClick={handleEmergencyFreezeFromBooth}
+                              title="อายัดบัตรด่วนกรณีสงสัยถูกขโมย"
+                              className="px-3 py-3 rounded-xl bg-red-50 text-red-700 border border-red-200 text-xs font-bold hover:bg-red-100 disabled:opacity-50 transition cursor-pointer inline-flex items-center gap-1"
+                            >
+                              <Lock className="w-3.5 h-3.5" />
+                              อายัด
+                            </button>
+                          </div>
+                          <p className="text-[10px] text-center font-mono text-slate-400">
+                            รหัสป้องกันการตัดซ้ำ: {pendingWalletCharge.txId.slice(-12)}
+                          </p>
                         </div>
-                        <p className="text-xs font-bold text-rose-700 mt-2">สแกน QR Code ผู้ร่วมสนุก</p>
-                        <p className="text-[10px] text-slate-400 mt-1">สแกนเพื่อผูกกิจกรรมและยอดจำหน่าย</p>
+                      );
+                    })()}
+
+                    {/* Cashless Success Receipt */}
+                    {lastCashlessReceipt && (
+                      <div className="rounded-2xl bg-emerald-900 text-white p-4 space-y-1.5 text-xs animate-in fade-in">
+                        <p className="font-black text-emerald-300 flex items-center gap-1.5">
+                          <CheckCircle2 className="w-4 h-4" /> ใบเสร็จชำระเงิน Cashless สำเร็จ
+                        </p>
+                        <p>ผู้ถือบัตร: <strong>{lastCashlessReceipt.userName}</strong> (ที่นั่ง {lastCashlessReceipt.seatId})</p>
+                        <p>บูธ: {lastCashlessReceipt.boothName}</p>
+                        <p className="font-mono">ยอดตัดจ่าย: <strong>฿{lastCashlessReceipt.amount.toLocaleString('th-TH', { minimumFractionDigits: 2 })}</strong></p>
+                        <p className="font-mono text-emerald-200">คงเหลือในบัตร: <strong>฿{lastCashlessReceipt.balanceAfter.toLocaleString('th-TH', { minimumFractionDigits: 2 })}</strong></p>
+                        {lastCashlessReceipt.notifySummary && (
+                          <p className="text-[11px] text-emerald-200/90 pt-0.5">{lastCashlessReceipt.notifySummary}</p>
+                        )}
+                        <p className="font-mono text-[10px] text-emerald-400/80 pt-1">Ref: {lastCashlessReceipt.txId}</p>
                       </div>
+                    )}
+
+                    {!pendingWalletCharge && (
+                      isBoothCameraActive ? (
+                        <div className="w-full max-w-[280px] flex flex-col items-center mx-auto mt-4">
+                          <div className="w-full rounded-3xl overflow-hidden shadow-inner border-4 border-primary/40 relative bg-slate-900 aspect-square">
+                            <Scanner 
+                              onScan={(result) => result && result.length > 0 && processBoothScan(result[0].rawValue)}
+                              components={{ audio: false, finder: false }}
+                              styles={{ container: { width: '100%', height: '100%' } }}
+                            />
+                            <div className="absolute inset-0 border-4 border-slate-800/10 pointer-events-none z-10" />
+                            <div className="absolute inset-x-0 top-1/2 h-0.5 bg-primary shadow-[0_0_15px_var(--theme-primary)] opacity-80 animate-pulse z-20" />
+                            <button 
+                              type="button"
+                              onClick={() => setIsBoothCameraActive(false)}
+                              className="absolute top-2 right-2 bg-black/50 p-2 rounded-full text-white hover:bg-black/80 z-30 transition-colors"
+                              title="ปิดกล้อง"
+                            >
+                              <X className="w-5 h-5" />
+                            </button>
+                          </div>
+                          <p className="text-[10px] font-bold text-primary uppercase tracking-widest mt-2 animate-pulse">
+                            {boothPayMode === 'cashless' ? 'สแกน Wallet QR / บัตรรายบุคคล...' : 'กล้องบูธกำลังแสตนด์บาย...'}
+                          </p>
+                        </div>
+                      ) : (
+                        <div 
+                          className={`w-full h-40 rounded-2xl flex flex-col items-center justify-center border border-dashed cursor-pointer transition-all duration-300 group mt-4 shadow-sm ${
+                            boothPayMode === 'cashless'
+                              ? 'bg-emerald-50/50 border-emerald-300 hover:bg-emerald-50'
+                              : 'bg-rose-50/40 border-rose-200 hover:bg-rose-50'
+                          }`}
+                          onClick={() => setIsBoothCameraActive(true)}
+                        >
+                          <div className="p-3 bg-white rounded-xl shadow-sm border border-slate-100 group-hover:scale-110 transition-transform">
+                            <Camera className={`w-8 h-8 ${boothPayMode === 'cashless' ? 'text-emerald-600' : 'text-rose-500'}`} />
+                          </div>
+                          <p className={`text-xs font-bold mt-2 ${boothPayMode === 'cashless' ? 'text-emerald-800' : 'text-rose-700'}`}>
+                            {boothPayMode === 'cashless' ? 'สแกน QR เพื่อตรวจยอด & ตัดเงิน Cashless' : 'สแกน QR Code ผู้ร่วมสนุก'}
+                          </p>
+                          <p className="text-[10px] text-slate-400 mt-1">
+                            {boothPayMode === 'cashless' ? 'ระบบจะไม่ตัดเงินจนกว่าจะกดยืนยัน' : 'สแกนเพื่อผูกกิจกรรมและยอดจำหน่าย'}
+                          </p>
+                        </div>
+                      )
                     )}
 
                     <button 
@@ -886,10 +1367,18 @@ export default function StaffPortalView({
                     </button>
 
                     {boothScanResult && (
-                      <div className={`p-4 rounded-xl flex items-start gap-3 border animate-in zoom-in-95 ${boothScanResult.status === 'success' ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-red-50 text-red-800 border-red-200'}`}>
+                      <div className={`p-4 rounded-xl flex items-start gap-3 border animate-in zoom-in-95 ${
+                        boothScanResult.status === 'success'
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          : boothScanResult.status === 'warning'
+                            ? 'bg-amber-50 text-amber-800 border-amber-200'
+                            : 'bg-red-50 text-red-800 border-red-200'
+                      }`}>
                         {boothScanResult.status === 'success' ? <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" /> : <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />}
                         <div className="flex-1 min-w-0">
-                          <p className="font-bold text-xs">{boothScanResult.status === 'success' ? 'บันทึกสำเร็จ' : 'ข้อผิดพลาด'}</p>
+                          <p className="font-bold text-xs">
+                            {boothScanResult.status === 'success' ? 'สำเร็จ' : boothScanResult.status === 'warning' ? 'แจ้งเตือน' : 'ข้อผิดพลาด'}
+                          </p>
                           <p className="text-[11px] mt-1 whitespace-pre-line leading-relaxed">{boothScanResult.message}</p>
                         </div>
                       </div>

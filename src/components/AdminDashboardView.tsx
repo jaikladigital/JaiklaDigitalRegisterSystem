@@ -7,6 +7,7 @@ import {
 } from "../utils/ticketGenerator";
 import { getEmailHtml, EmailTheme } from "../utils/emailTemplates";
 import { PendingEmail, Table, TicketPayload, ZoneType } from "../types";
+import AdminWalletTab from "./AdminWalletTab";
 import { ZONES, generateInitialTables, getZoneStyle } from "../data";
 import { logStaffAction } from "../lib/logger";
 import { 
@@ -44,6 +45,7 @@ import {
   ShieldCheck,
   Activity,
   Store,
+  Wallet,
   History,
   Landmark,
   FileSpreadsheet,
@@ -609,7 +611,8 @@ type AdminTabId =
   | "emails"
   | "notifications"
   | "slips"
-  | "booths";
+  | "booths"
+  | "wallet";
 
 interface AdminTabMeta {
   id: AdminTabId;
@@ -666,6 +669,12 @@ const ADMIN_TABS_CONFIG: AdminTabMeta[] = [
     label: "บูธกิจกรรม & รายงาน",
     description: "สร้างบูธ ตั้งค่าส่วนแบ่ง GP และดูรายงานสรุปยอดขายสุทธิ",
     renderIcon: (className = "w-3.5 h-3.5") => <Store className={className} />,
+  },
+  {
+    id: "wallet",
+    label: "กระเป๋าเงิน Cashless",
+    description: "เติมเงินเข้าบัตร คืนเงิน ตั้งค่า PIN อายัดบัตร และตรวจสมุดบัญชี",
+    renderIcon: (className = "w-3.5 h-3.5") => <Wallet className={className} />,
   },
 ];
 
@@ -1634,7 +1643,7 @@ export default function AdminDashboardView({
   });
   const [selectedAllocation, setSelectedAllocation] = useState<any>(null);
   const [activeTab, setActiveTab] = useState<
-    "overview" | "users" | "logs" | "emails" | "notifications" | "slips" | "booths" | "move_seats"
+    "overview" | "users" | "logs" | "emails" | "notifications" | "slips" | "booths" | "move_seats" | "wallet"
   >(() => {
     if (typeof window !== "undefined") {
       const p = new URLSearchParams(window.location.search);
@@ -1650,6 +1659,7 @@ export default function AdminDashboardView({
           "slips",
           "booths",
           "move_seats",
+          "wallet",
         ].includes(tab)
       ) {
         return tab as any;
@@ -1666,6 +1676,7 @@ export default function AdminDashboardView({
           "slips",
           "booths",
           "move_seats",
+          "wallet",
         ].includes(saved)
       ) {
         return saved as any;
@@ -6903,7 +6914,7 @@ export default function AdminDashboardView({
                               });
                             }
                           }}
-                          className="bg-primary text-white hover:bg-rose-700 px-4 py-2 rounded-xl font-bold transition flex items-center gap-2"
+                          className="bg-primary text-white hover:bg-primary-hover px-4 py-2 rounded-xl font-bold transition flex items-center gap-2"
                         >
                           <Mail className="w-4 h-4" /> ส่ง (Send Now)
                         </button>
@@ -8164,6 +8175,23 @@ export default function AdminDashboardView({
           activeZones={activeZones}
           setPendingEmails={setPendingEmails}
           onNotify={showToast}
+        />
+      ) : activeTab === "wallet" ? (
+        <AdminWalletTab
+          tickets={tickets}
+          booths={booths}
+          localConfig={localConfig}
+          onSaveWalletSettings={async (settings) => {
+            const nextConfig = { ...localConfig, ...settings };
+            setLocalConfig(nextConfig);
+            await setConfig(nextConfig);
+          }}
+          onNotify={(msg, type) =>
+            showToast({
+              type: type === "error" ? "error" : type === "warning" ? "warning" : type === "info" ? "info" : "success",
+              title: msg,
+            })
+          }
         />
       ) : null}
 
@@ -10934,7 +10962,7 @@ export default function AdminDashboardView({
                   type="button"
                   disabled={isSavingTabOrder}
                   onClick={handleSaveTabsOrder}
-                  className="flex-1 sm:flex-initial px-5 py-2.5 rounded-xl bg-primary hover:bg-rose-700 text-white text-xs font-bold shadow-md transition flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-70 disabled:cursor-wait"
+                  className="flex-1 sm:flex-initial px-5 py-2.5 rounded-xl bg-primary hover:bg-primary-hover text-white text-xs font-bold shadow-md transition flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-70 disabled:cursor-wait"
                 >
                   {isSavingTabOrder ? (
                     <>

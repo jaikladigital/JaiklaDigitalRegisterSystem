@@ -110,6 +110,119 @@
         "read": "true",
         "write": "request.auth != null"
       }
+    },
+    "wallets": {
+      "__doc__": "Cashless attendee wallets keyed by ticketId_seatId. Separate from public tickets so balances and PIN hashes are never exposed publicly.",
+      "fields": {
+        "walletId": "string",
+        "ticketId": "string",
+        "seatId": "number",
+        "tableId": "string",
+        "userName": "string",
+        "balance": "number",
+        "totalToppedUp": "number",
+        "totalSpent": "number",
+        "totalRefunded": "number",
+        "status": "string",
+        "walletCode": "string",
+        "pinEnabled": "boolean",
+        "pinHash": "string?",
+        "pinSalt": "string?",
+        "ownerEmail": "string?",
+        "ownerLineUserId": "string?",
+        "notifyPreference": "string?",
+        "version": "number",
+        "createdAt": "timestamp",
+        "updatedAt": "timestamp",
+        "updatedBy": "string"
+      },
+      "rules": {
+        "read": "isStaffOrAdmin()",
+        "create": "isAdmin() || (isStaffOrAdmin() && balance == 0)",
+        "update": "action-based: payment & freeze by staff/admin, topup/refund/PIN/code_rotate by admin only",
+        "delete": "false"
+      }
+    },
+    "walletTransactions": {
+      "__doc__": "Immutable append-only financial ledger for all cashless wallet top-ups, booth payments, refunds, and security events.",
+      "fields": {
+        "txId": "string",
+        "walletId": "string",
+        "ticketId": "string",
+        "seatId": "number",
+        "userName": "string",
+        "type": "string",
+        "amount": "number",
+        "balanceBefore": "number",
+        "balanceAfter": "number",
+        "boothId": "string",
+        "boothName": "string",
+        "paymentMethod": "string",
+        "referenceNote": "string",
+        "staffUid": "string",
+        "staffEmail": "string",
+        "createdAt": "timestamp"
+      },
+      "rules": {
+        "read": "isStaffOrAdmin()",
+        "create": "isStaffOrAdmin() with staffUid == request.auth.uid, createdAt == request.time, and getAfter wallet balance consistency",
+        "update": "false",
+        "delete": "false"
+      }
+    },
+    "ticketWalletReports": {
+      "__doc__": "Per-ticket Cashless financial statements indexed directly by ticketId, with immutable entries and email/LINE notification delivery logs.",
+      "fields": {
+        "ticketId": "string",
+        "userName": "string",
+        "tableId": "string",
+        "totalToppedUp": "number",
+        "totalSpent": "number",
+        "totalRefunded": "number",
+        "entryCount": "number",
+        "lastTxId": "string",
+        "lastTxType": "string",
+        "lastAmount": "number",
+        "lastBalanceAfter": "number",
+        "ownerEmail": "string?",
+        "ownerLineUserId": "string?",
+        "updatedAt": "timestamp"
+      },
+      "rules": {
+        "read": "isStaffOrAdmin()",
+        "create": "isStaffOrAdmin()",
+        "update": "isStaffOrAdmin()",
+        "delete": "false"
+      }
+    },
+    "taxProfiles": {
+      "__doc__": "Protected organizer and per-booth receipt/tax profiles containing legal name, Thai 13-digit Tax ID / National ID, VAT settings, and tax exemption flag. Never exposed publicly.",
+      "fields": {
+        "profileId": "string",
+        "scope": "string",
+        "boothId": "string",
+        "taxExempt": "boolean",
+        "entityType": "string",
+        "legalName": "string",
+        "branchCode": "string",
+        "taxId": "string",
+        "vatRegistered": "boolean",
+        "vatRate": "number",
+        "withholdingTaxRate": "number",
+        "address": "string",
+        "phone": "string",
+        "email": "string",
+        "receiptFooterNote": "string",
+        "updatedAt": "timestamp",
+        "updatedBy": "string"
+      },
+      "rules": {
+        "read": "isStaffOrAdmin()",
+        "create": "isAdmin()",
+        "update": "isAdmin()",
+        "delete": "false"
+      }
     }
   }
 }
+

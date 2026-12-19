@@ -8,7 +8,7 @@ import { normalizeLineOaInfo } from '../utils/lineHelpers';
 export default function SuccessView({ onGoToTickets }: any) {
   const { config } = useContext(ConfigContext);
   const successMessage = config.notificationCustomerSuccess || 'ชำระเงินเรียบร้อย ตรวจสอบอีเมลของคุณ';
-  const lineInfo = normalizeLineOaInfo(config.lineGroupLink);
+  const lineInfo = normalizeLineOaInfo(config.lineSupportOa || config.lineGroupLink);
 
   return (
     <div className="flex flex-col items-center justify-center min-h-[60vh]">
